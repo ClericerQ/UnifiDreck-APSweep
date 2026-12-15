@@ -1,0 +1,1 @@
+# MAC (aa:bb:cc:dd:ee:ff), MAC-Praefix (aa:bb:cc) oder Hostname-Glob, eine pro Zeile
