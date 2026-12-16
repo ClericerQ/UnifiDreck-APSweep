@@ -1,18 +1,19 @@
 #!/bin/sh
-VERSION=5
+VERSION=10
 
 GW_INTERVAL=5
 GW_FAIL=4
 GW_OK=3
 LINK_EVERY=12
-LINK_FAIL=3
-MIN_UPTIME=900
-GW_REBOOT_AFTER=3600
+LINK_WAIT=900
+LINK_WAIT_MAX=14400
 LOG_MAX=200
+NIGHT_REBOOT_HOUR=3
 
 DIR=/etc/persistent
 LOG=$DIR/apguard.log
 PID=/var/run/apguard.pid
+BACKOFF=$DIR/apguard.backoff
 
 uptime_s() { cut -d. -f1 /proc/uptime; }
 
@@ -25,7 +26,7 @@ plog() {
 persist() {
 	[ "$1" != force ] && [ -n "$last_persist" ] && [ $(($(uptime_s) - last_persist)) -lt 900 ] && return
 	last_persist=$(uptime_s)
-	cfgmtd -w -p $DIR/ >/dev/null 2>&1
+	cfgmtd -w -p /etc/ >/dev/null 2>&1
 }
 
 get_gw() { ip route | awk '/^default/ {print $3; exit}'; }
@@ -79,11 +80,31 @@ link_ok() {
 	return 1
 }
 
+backoff_n() {
+	n=$(sed -n 1p $BACKOFF 2>/dev/null)
+	echo ${n:-0}
+}
+
+link_wait() {
+	w=$LINK_WAIT
+	i=$(backoff_n)
+	while [ "$i" -gt 0 ] && [ "$w" -lt "$LINK_WAIT_MAX" ]; do w=$((w * 2)); i=$((i - 1)); done
+	[ "$w" -gt "$LINK_WAIT_MAX" ] && w=$LINK_WAIT_MAX
+	echo $w
+}
+
+link_bounce() {
+	for p in $(uplink_ports); do ifconfig $p down 2>/dev/null; done
+	sleep 5
+	for p in $(uplink_ports); do ifconfig $p up 2>/dev/null; done
+}
+
 do_reboot() {
 	plog REBOOT "$1"
 	persist force
 	sync
 	reboot
+	sleep 120
 }
 
 [ -f $PID ] && kill -0 "$(cat $PID 2>/dev/null)" 2>/dev/null && exit 0
@@ -97,15 +118,15 @@ bad=0
 good=0
 tick=0
 linkbad=0
+link_since=0
 outage_since=0
-gw_down_since=0
 
 while :; do
 	if ping_gw; then
 		good=$((good + 1)); bad=0
-		gw_down_since=0
 		if [ "$good" -ge "$GW_OK" ] && [ "$state" != up ]; then
 			wifi_is_up || wifi_on
+			[ -f $BACKOFF ] && rm -f $BACKOFF && persist force
 			state=up
 			if [ "$outage_since" -gt 0 ]; then
 				plog WIFI_ON "outage=$(($(uptime_s) - outage_since))s"
@@ -117,34 +138,45 @@ while :; do
 		fi
 	else
 		bad=$((bad + 1)); good=0
-		[ "$gw_down_since" -eq 0 ] && gw_down_since=$(uptime_s)
 		lim=$GW_FAIL
 		[ "$state" = unknown ] && lim=1
 		if [ "$bad" -ge "$lim" ]; then
 			if [ "$state" != down ]; then
 				state=down
 				outage_since=$(uptime_s)
+				outage_new=1
 				plog WIFI_OFF "gw=$(get_gw) link=$(link_ok && echo up || echo down)"
 			fi
 			wifi_is_up && wifi_off
-		fi
-		if [ "$GW_REBOOT_AFTER" -gt 0 ] && [ "$(uptime_s)" -gt "$MIN_UPTIME" ] \
-			&& [ $(($(uptime_s) - gw_down_since)) -ge "$GW_REBOOT_AFTER" ]; then
-			do_reboot "gw_unreachable_${GW_REBOOT_AFTER}s"
+			[ "$outage_new" = 1 ] && persist force && outage_new=0
 		fi
 	fi
 
 	tick=$((tick + 1))
 	if [ "$tick" -ge "$LINK_EVERY" ]; then
 		tick=0
+		[ "$(date +%H)" -eq "$NIGHT_REBOOT_HOUR" ] && [ "$(uptime_s)" -gt 3600 ] && do_reboot night
 		if link_ok; then
-			[ "$linkbad" -gt 0 ] && plog LINK_UP "after=${linkbad}checks"
+			[ "$linkbad" -gt 0 ] && plog LINK_UP "after=$(($(uptime_s) - link_since))s"
 			linkbad=0
 		else
-			linkbad=$((linkbad + 1))
-			[ "$linkbad" -eq 1 ] && plog LINK_DOWN "ports=$(uplink_ports | tr '\n' ' ')"
-			if [ "$linkbad" -ge "$LINK_FAIL" ] && [ "$(uptime_s)" -gt "$MIN_UPTIME" ]; then
-				do_reboot "link_down"
+			if [ "$linkbad" -eq 0 ]; then
+				linkbad=1
+				link_since=$(uptime_s)
+				plog LINK_DOWN "ports=$(uplink_ports | tr '\n' ' ')reboot_in=$(link_wait)s"
+			fi
+			if [ $(($(uptime_s) - link_since)) -ge "$(link_wait)" ]; then
+				wait_s=$(link_wait)
+				n=$(backoff_n)
+				echo $((n + 1)) > $BACKOFF
+				if [ "$n" -eq 0 ]; then
+					do_reboot "link_down_after_${wait_s}s"
+				else
+					link_since=$(uptime_s)
+					plog BOUNCE "after=${wait_s}s next_in=$(link_wait)s"
+					persist
+					link_bounce
+				fi
 			fi
 		fi
 	fi

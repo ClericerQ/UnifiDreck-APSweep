@@ -27,7 +27,8 @@ SUM=$(md5sum < "$AP_SCRIPT" | cut -d' ' -f1)
 
 REMOTE='
 F='$REMOTE_SCRIPT'
-C=/etc/crontabs/root
+C=/etc/crontabs/$(id -un)
+S=/tmp/system.cfg
 s=ok
 chg=0
 if [ "$(md5sum < $F 2>/dev/null | cut -d" " -f1)" != "'$SUM'" ]; then
@@ -38,13 +39,21 @@ if [ "$(md5sum < $F 2>/dev/null | cut -d" " -f1)" != "'$SUM'" ]; then
 else
 	cat > /dev/null
 fi
+mkdir -p /etc/crontabs
 if ! grep -qF $F $C 2>/dev/null; then
 	echo "* * * * * $F >/dev/null 2>&1" >> $C
-	echo root >> /etc/crontabs/cron.update
+	echo $(id -un) >> /etc/crontabs/cron.update
 	s=$s+cron
 fi
+if [ -f $S ] && ! grep -q "^cron\..*\.cmd=$F\$" $S; then
+	n=$(awk -F. "/^cron\.[0-9]+\./ {if (\$2 > m) m = \$2} END {print m + 1}" $S)
+	grep -q "^cron\.status=" $S || echo cron.status=enabled >> $S
+	sed -i "s/^cron\.status=.*/cron.status=enabled/" $S
+	printf "cron.$n.status=enabled\ncron.$n.user=$(id -un)\ncron.$n.job.1.status=enabled\ncron.$n.job.1.schedule=* * * * *\ncron.$n.job.1.cmd=$F\n" >> $S
+	s=$s+boot; chg=1
+fi
 pidof crond >/dev/null 2>&1 || { crond -c /etc/crontabs 2>/dev/null || /etc/init.d/cron restart >/dev/null 2>&1; s=$s+crond; }
-[ $chg = 1 ] && cfgmtd -w -p '$REMOTE_DIR'/ >/dev/null 2>&1
+[ $chg = 1 ] && cfgmtd -w -p /etc/ >/dev/null 2>&1
 if ! { [ -f /var/run/apguard.pid ] && kill -0 "$(cat /var/run/apguard.pid)" 2>/dev/null; }; then
 	$F >/dev/null 2>&1 &
 	s=$s+started
@@ -136,14 +145,15 @@ report() {
 			$3 == "WIFI_OFF" { off++ }
 			$3 == "WIFI_ON" && $4 ~ /outage=/ { split($4, a, "="); sub("s", "", a[2]); tot += a[2]; if (a[2] > max) max = a[2] }
 			$3 == "LINK_DOWN" { ld++ }
+			$3 == "BOUNCE" { bo++ }
 			$3 == "REBOOT" { rb++; last = $1 " " $4 }
-			END { printf "%s starts=%d wifi_off=%d outage_sum=%ds outage_max=%ds link_down=%d reboots=%d last_reboot=%s\n", mac, st, off, tot, max, ld, rb, last }
+			END { printf "%s starts=%d wifi_off=%d outage_sum=%ds outage_max=%ds link_down=%d bounces=%d reboots=%d last_reboot=%s\n", mac, st, off, tot, max, ld, bo, rb, last }
 		' "$f"
 	done
 }
 
 case ${1:-sweep} in
-sweep) exec 9>"$DIR/.sweep.lock"; flock -n 9 || exit 0; sweep | tee >(grep -vE " ok$| OFFLINE seit " >> "$STATE_LOG"); [ "$(wc -l < "$STATE_LOG" 2>/dev/null || echo 0)" -gt 5000 ] && tail -n 2500 "$STATE_LOG" > "$STATE_LOG.tmp" && mv "$STATE_LOG.tmp" "$STATE_LOG" ;;
+sweep) exec 9>"$DIR/.sweep.lock"; flock -n 9 || exit 0; sweep | tee >(grep -vE " ok$| OFFLINE seit " >> "$STATE_LOG"); [ "$(wc -l < "$STATE_LOG" 2>/dev/null || echo 0)" -gt 5000 ] && tail -n 2500 "$STATE_LOG" > "$STATE_LOG.tmp" && mv "$STATE_LOG.tmp" "$STATE_LOG"; true ;;
 report) report ;;
 log) shift; cat "$LOGDIR"/${1//:/}.log ;;
 *) echo "usage: $0 [sweep|report|log <mac>]"; exit 1 ;;
